@@ -1,34 +1,53 @@
 {
-    "name": "list-files",
+    "name": "@supercat1337/list-files",
     "version": "1.1.0",
-    "description": "CLI tool to recursively list files in a directory with glob includes/excludes, relative/absolute paths, and optional file output",
-    "type": "module",
+    "description": "Recursively list files with glob includes/excludes, .gitignore support, and TOML configuration.",
     "bin": {
-        "list-files": "src/index.js"
+        "list-files": "./src/index.js"
+    },
+    "main": "./src/index.js",
+    "type": "module",
+    "engines": {
+        "node": ">=18"
     },
     "files": [
-        "src"
-    ],
-    "keywords": [
-        "list-files",
-        "file-listing",
-        "glob",
-        "cli"
+        "src/"
     ],
     "scripts": {
-        "start": "node src/index.js"
+        "start": "node ./src/index.js",
+        "test": "node --test",
+        "prepublishOnly": "npm test"
     },
+    "keywords": [
+        "list",
+        "files",
+        "recursive",
+        "glob",
+        "fast-glob",
+        "gitignore",
+        "toml",
+        "config",
+        "cli",
+        "devtools",
+        "filesystem"
+    ],
+    "author": "Albert Bazaleev",
+    "license": "MIT",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/supercat1337/list-files.git"
     },
-    "engines": {
-        "node": ">=18.0.0"
+    "bugs": {
+        "url": "https://github.com/supercat1337/list-files/issues"
     },
-    "author": "Albert Bazaleev",
-    "license": "MIT",
+    "homepage": "https://github.com/supercat1337/list-files#readme",
     "dependencies": {
         "fast-glob": "^3.3.3",
-        "minimist": "^1.2.8"
+        "ignore": "^7.0.0",
+        "minimist": "^1.2.8",
+        "smol-toml": "^1.9.1"
+    },
+    "devDependencies": {
+        "eslint-plugin-jsdoc": "^63.3.3"
     }
 }

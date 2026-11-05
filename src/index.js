@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-
 // @ts-check
 
 import fg from 'fast-glob';
 import fs from 'node:fs';
 import path from 'node:path';
 import minimist from 'minimist';
-import { getError } from './utils.js';
+import { getError, prepareGitignore } from './utils.js';
+import { loadConfig } from './config.js';
 
 /**
  * Displays the help message.
@@ -19,39 +19,48 @@ List all files recursively inside the specified directory (or current directory 
 Paths are printed relative to the current working directory by default.
 
 Arguments:
-  directory               Target directory to scan (default: current directory)
+  directory                Target directory to scan (default: current directory)
 
 Options:
-  -i, --include <pattern> Include files/directories matching a glob pattern (can be repeated, default: "**/*")
-  -e, --exclude <pattern> Exclude files/directories matching a glob pattern (can be repeated)
-  -a, --absolute          Print absolute file paths
-  -o, --output <file>     Write output to a file instead of stdout
-  -h, --help              Show this help message
+  -i, --include <pattern>  Include files matching a glob pattern (repeatable, default: "**/*")
+  -e, --exclude <pattern>  Exclude files/directories by glob pattern (repeatable)
+      --gitignore          Respect .gitignore from the target directory (or nearest parent)
+  -a, --absolute           Print absolute file paths
+      --relative-to <dir>  Base directory for relative paths (default: cwd)
+  -o, --output <file>      Write output to a file instead of stdout
+  -c, --config <file>      Load options from a TOML config file
+  -h, --help               Show this help message
+
+Boolean flags accept --no-<flag> to override values enabled in a config file.
 
 Glob pattern examples:
-  "*.js"                  All .js files in the root of the scanned directory
-  "**/*.test.js"          All .test.js files in any subdirectory
-  "src/**/*.ts"           All .ts files inside src/
-  "node_modules/**"       Exclude the entire node_modules folder
-  "**/temp/*"             All files inside any 'temp' folder
+  "*.js"                   .js files in the root of the scanned directory
+  "**/*.test.js"           .test.js files in any subdirectory
+  "src/**/*.ts"            .ts files inside src/
+  "node_modules/**"        Entire node_modules folder
+  "**/temp/*"              Files inside any 'temp' folder
+
+Config file example (list-files.toml):
+  include = ["**/*.js", "**/*.ts"]
+  exclude = ["**/node_modules", "**/.git"]
+  gitignore = true
+  relative_to = "."
 
 Examples:
   list-files
   list-files ./src
-  list-files --include "*.js"
-  list-files -i "src/**/*.ts" -i "lib/**/*.ts"
-  list-files -e "**/*.log"
-  list-files -e "node_modules/**" -e "dist/**" --absolute
-  list-files /home/user/project -i "**/*.js" -e "*.test.js"
-  list-files -o files.txt
-  list-files ./src -i "*.js" -e "*.test.js" -o output.txt
+  list-files -i "**/*.js" -e "**/*.test.js"
+  list-files --gitignore --relative-to .
+  list-files -c list-files.toml
+  list-files -c list-files.toml --no-gitignore
+  list-files --gitignore -o files.txt
 `);
 }
 
 /**
  * Writes output lines to a file or console.
- * @param {string[]} lines - Lines to write
- * @param {string | undefined} outputFilePath - Path to output file, or undefined for stdout
+ * @param {string[]} lines
+ * @param {string | undefined} outputFilePath
  * @returns {Promise<void>}
  */
 async function writeOutput(lines, outputFilePath) {
@@ -60,111 +69,278 @@ async function writeOutput(lines, outputFilePath) {
         try {
             await fs.promises.writeFile(outputFilePath, content, 'utf8');
         } catch (e) {
-            let error = getError(e);
+            const error = getError(e);
             console.error(`Error writing to file "${outputFilePath}":`, error.message);
             process.exit(1);
         }
     } else {
-        // Print to stdout
-        for (const line of lines) {
-            console.log(line);
-        }
+        for (const line of lines) {console.log(line);}
     }
 }
 
 /**
- * Main entry point of the file listing utility.
+ * Finds the nearest .gitignore at or above `startDir`.
+ * @param {string} startDir
+ * @returns {string | null}
+ */
+function findGitignore(startDir) {
+    let current = path.resolve(startDir);
+    for (;;) {
+        const candidate = path.join(current, '.gitignore');
+        if (fs.existsSync(candidate)) {return candidate;}
+        const parent = path.dirname(current);
+        if (parent === current) {return null;}
+        current = parent;
+    }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function normalizePatterns(value) {
+    const arr = Array.isArray(value) ? value : [value];
+    return arr.filter(/**
+                       * @param p
+                       * @returns {p is string}
+                       */ p => typeof p === 'string' && p.length > 0);
+}
+
+/**
+ * Resolves a boolean CLI flag to a tri-state value.
+ *
+ * - `--no-<name>` / `--no-<short>` → false
+ * - `--<name>` (or short alias) → true
+ * - neither → undefined (fall through to config / default)
+ *
+ * Negation is checked against the raw argv because minimist resolves
+ * `--no-X` against a later `-X value` depending on argument order.
+ *
+ * @param {string[]} argv
+ * @param {Record<string, any>} args
+ * @param {string} name - Long flag name
+ * @param {string} [shortName] - Short alias, if any
+ * @returns {boolean | undefined}
+ */
+function resolveBool(argv, args, name, shortName) {
+    if (argv.includes(`--no-${name}`)) {return false;}
+    if (shortName && argv.includes(`--no-${shortName}`)) {return false;}
+    if (args[name] === true) {return true;}
+    return undefined;
+}
+
+/**
+ * Merges CLI options with a loaded config file.
+ *
+ * - `include`: CLI replaces the config list if at least one -i was passed;
+ *   otherwise the config value; otherwise `["** /*"]`.
+ * - `exclude`: always merged (config first, CLI appended, deduplicated).
+ * - Booleans: CLI wins when explicitly set (including `--no-<flag>`);
+ *   otherwise config value; otherwise `false`.
+ * - String options: CLI wins when set; otherwise config value.
+ *
+ * @param {{
+ *   argv: string[],
+ *   args: Record<string, any>,
+ *   config: import('./config.js').ConfigFile | null,
+ * }} input
+ */
+function mergeOptions({ argv, args, config }) {
+    const cliInclude = normalizePatterns(args.include);
+    const configInclude = config?.include ?? [];
+
+    /** @type {string[]} */
+    let include;
+    if (cliInclude.length > 0) {
+        include = cliInclude;
+    } else if (configInclude.length > 0) {
+        include = configInclude;
+    } else {
+        include = ['**/*'];
+    }
+
+    const exclude = [
+        ...new Set([...(config?.exclude ?? []), ...normalizePatterns(args.exclude)]),
+    ];
+
+    const gitignore =
+        resolveBool(argv, args, 'gitignore') ?? config?.gitignore ?? false;
+    const absolute =
+        resolveBool(argv, args, 'absolute', 'a') ?? config?.absolute ?? false;
+
+    /** @type {string | undefined} */
+    let output;
+    if (typeof args.output === 'string' && args.output.length > 0) {
+        output = args.output;
+    } else if (config?.output) {
+        output = config.output;
+    }
+
+    /** @type {string | undefined} */
+    let relativeTo;
+    if (typeof args['relative-to'] === 'string' && args['relative-to'].length > 0) {
+        relativeTo = args['relative-to'];
+    } else if (config?.relative_to) {
+        relativeTo = config.relative_to;
+    }
+
+    return { include, exclude, gitignore, absolute, output, relativeTo };
+}
+
+/**
+ * Main entry point.
  * @returns {Promise<void>}
  */
 async function main() {
-    const argv = minimist(process.argv.slice(2), {
-        boolean: ['absolute', 'help', 'a', 'h'],
+    const rawArgv = process.argv.slice(2);
+    const args = minimist(rawArgv, {
+        boolean: ['absolute', 'help', 'gitignore', 'a', 'h'],
         alias: {
             a: 'absolute',
             i: 'include',
             e: 'exclude',
             h: 'help',
             o: 'output',
+            c: 'config',
         },
-        default: {
-            include: [],
-            exclude: [],
-        },
+        string: ['output', 'relative-to', 'config'],
+        default: { include: [], exclude: [] },
     });
 
-    if (argv.help) {
+    if (args.help) {
         showHelp();
         process.exit(0);
     }
 
-    const targetDir = argv._[0] || '.';
-    const outputFile = argv.output;
+    // --config: require a non-empty path when the flag is present
+    /** @type {import('./config.js').ConfigFile | null} */
+    let config = null;
+    if (args.config !== undefined) {
+        if (typeof args.config !== 'string' || args.config.length === 0) {
+            console.error('Error: --config requires a file path');
+            process.exit(1);
+        }
+        try {
+            config = loadConfig(args.config);
+        } catch (e) {
+            const error = getError(e);
+            console.error(`Error: ${error.message}`);
+            process.exit(1);
+        }
+    }
 
-    // Validate output file path if provided
-    if (outputFile && typeof outputFile !== 'string') {
+    // --output: require a non-empty path when the flag is present
+    if (
+        args.output !== undefined &&
+        (typeof args.output !== 'string' || args.output.length === 0)
+    ) {
         console.error('Error: --output requires a file path');
         process.exit(1);
     }
 
-    // Resolve absolute path and validate directory
+    // --relative-to: require a non-empty path when the flag is present
+    if (
+        args['relative-to'] !== undefined &&
+        (typeof args['relative-to'] !== 'string' ||
+            args['relative-to'].length === 0)
+    ) {
+        console.error('Error: --relative-to requires a directory path');
+        process.exit(1);
+    }
+
+    const merged = mergeOptions({ argv: rawArgv, args, config });
+
+    const targetDir = args._[0] || '.';
+
+    // Validate target directory
     let dirAbsolute;
     try {
         dirAbsolute = path.resolve(targetDir);
-        const stat = fs.statSync(dirAbsolute);
-        if (!stat.isDirectory()) {
+        if (!fs.statSync(dirAbsolute).isDirectory()) {
             console.error(`Error: "${targetDir}" is not a directory`);
             process.exit(1);
         }
     } catch (e) {
-        let error = getError(e);
+        const error = getError(e);
         console.error(`Error accessing directory "${targetDir}":`, error.message);
         process.exit(1);
     }
 
-    // Normalise include patterns
-    let includePatterns = argv.include;
-    if (!Array.isArray(includePatterns)) {
-        includePatterns = [includePatterns];
-    }
-    includePatterns = includePatterns.filter(
-        (/** @type {string} */ pattern) => pattern && typeof pattern === 'string'
-    );
-    if (includePatterns.length === 0) {
-        includePatterns = ['**/*'];
+    const relativeToBase = merged.relativeTo
+        ? path.resolve(merged.relativeTo)
+        : process.cwd();
+
+    // Prepare .gitignore
+    /** @type {import('ignore').Ignore | null} */
+    let gitignoreFilter = null;
+    /** @type {string[]} */
+    let gitignorePrunePatterns = [];
+    let gitignoreBase = '';
+
+    if (merged.gitignore) {
+        const gitignorePath = findGitignore(dirAbsolute);
+        if (!gitignorePath) {
+            console.error(
+                `Error: no .gitignore found in "${dirAbsolute}" or any parent directory`
+            );
+            process.exit(1);
+        }
+        gitignoreBase = path.dirname(gitignorePath);
+        const relativePrefix = path.relative(gitignoreBase, dirAbsolute);
+        if (relativePrefix.startsWith('..')) {
+            console.error(
+                `Error: target directory is outside the scope of ${gitignorePath}`
+            );
+            process.exit(1);
+        }
+        try {
+            const prepared = prepareGitignore(gitignorePath);
+            gitignoreFilter = prepared.filter;
+            if (relativePrefix === '') {
+                gitignorePrunePatterns = prepared.prunePatterns;
+            }
+        } catch (e) {
+            const error = getError(e);
+            console.error(`Error: failed to load ${gitignorePath}: ${error.message}`);
+            process.exit(1);
+        }
     }
 
-    // Normalise exclude patterns
-    let excludePatterns = argv.exclude;
-    if (!Array.isArray(excludePatterns)) {
-        excludePatterns = [excludePatterns];
-    }
-    excludePatterns = excludePatterns.filter(
-        (/** @type {string} */ pattern) => pattern && typeof pattern === 'string'
-    );
+    const combinedIgnore = [...merged.exclude, ...gitignorePrunePatterns];
 
     try {
-        const relativeFilePaths = await fg(includePatterns, {
+        const relativeFilePaths = await fg(merged.include, {
             cwd: dirAbsolute,
-            ignore: excludePatterns,
+            ignore: combinedIgnore,
             onlyFiles: true,
             absolute: false,
             followSymbolicLinks: false,
             dot: true,
         });
 
-        const outputLines = [];
-        for (const relPath of relativeFilePaths) {
-            const absolutePath = path.join(dirAbsolute, relPath);
-            let outputPath = argv.absolute
-                ? absolutePath
-                : path.relative(process.cwd(), absolutePath);
-            outputPath = outputPath.replace(/\\/g, '/');
-            outputLines.push(outputPath);
+        /** @type {string[]} */
+        let filtered = relativeFilePaths;
+        if (gitignoreFilter) {
+            const ig = gitignoreFilter;
+            const prefix = path.relative(gitignoreBase, dirAbsolute).replace(/\\/g, '/');
+            filtered = relativeFilePaths.filter(relPath => {
+                const checkPath = prefix ? `${prefix}/${relPath}` : relPath;
+                return !ig.ignores(checkPath);
+            });
         }
 
-        await writeOutput(outputLines, outputFile);
+        const outputLines = [];
+        for (const relPath of filtered) {
+            const absolutePath = path.join(dirAbsolute, relPath);
+            const outputPath = merged.absolute
+                ? absolutePath
+                : path.relative(relativeToBase, absolutePath);
+            outputLines.push(outputPath.replace(/\\/g, '/'));
+        }
+
+        await writeOutput(outputLines, merged.output);
     } catch (e) {
-        let error = getError(e);
+        const error = getError(e);
         console.error('Error while scanning files:', error.message);
         process.exit(1);
     }
