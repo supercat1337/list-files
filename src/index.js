@@ -74,7 +74,9 @@ async function writeOutput(lines, outputFilePath) {
             process.exit(1);
         }
     } else {
-        for (const line of lines) {console.log(line);}
+        for (const line of lines) {
+            console.log(line);
+        }
     }
 }
 
@@ -87,9 +89,13 @@ function findGitignore(startDir) {
     let current = path.resolve(startDir);
     for (;;) {
         const candidate = path.join(current, '.gitignore');
-        if (fs.existsSync(candidate)) {return candidate;}
+        if (fs.existsSync(candidate)) {
+            return candidate;
+        }
         const parent = path.dirname(current);
-        if (parent === current) {return null;}
+        if (parent === current) {
+            return null;
+        }
         current = parent;
     }
 }
@@ -100,10 +106,12 @@ function findGitignore(startDir) {
  */
 function normalizePatterns(value) {
     const arr = Array.isArray(value) ? value : [value];
-    return arr.filter(/**
-                       * @param p
-                       * @returns {p is string}
-                       */ p => typeof p === 'string' && p.length > 0);
+    return arr.filter(
+        /**
+         * @param p
+         * @returns {p is string}
+         */ p => typeof p === 'string' && p.length > 0
+    );
 }
 
 /**
@@ -123,10 +131,159 @@ function normalizePatterns(value) {
  * @returns {boolean | undefined}
  */
 function resolveBool(argv, args, name, shortName) {
-    if (argv.includes(`--no-${name}`)) {return false;}
-    if (shortName && argv.includes(`--no-${shortName}`)) {return false;}
-    if (args[name] === true) {return true;}
+    if (argv.includes(`--no-${name}`)) {
+        return false;
+    }
+    if (shortName && argv.includes(`--no-${shortName}`)) {
+        return false;
+    }
+    if (args[name] === true) {
+        return true;
+    }
     return undefined;
+}
+
+// --- Option validation -----------------------------------------------------
+// minimist silently accepts unknown flags: a typo like a Cyrillic "-с"
+// (U+0441) instead of "-c" makes the run fall back to defaults without any
+// warning. The tables below mirror the minimist config in main() and are
+// used to fail fast on unknown options.
+
+const LONG_BOOLEAN_FLAGS = new Set(['absolute', 'help', 'gitignore']);
+const LONG_VALUE_FLAGS = new Set(['include', 'exclude', 'output', 'relative-to', 'config']);
+const SHORT_BOOLEAN_FLAGS = new Set(['a', 'h']);
+const SHORT_VALUE_FLAGS = new Set(['i', 'e', 'o', 'c']);
+const NEGATABLE_FLAGS = new Set(['absolute', 'gitignore', 'a']);
+
+/** Cyrillic letters that look like Latin ones. */
+const HOMOGLYPHS = new Map([
+    ['а', 'a'],
+    ['е', 'e'],
+    ['к', 'k'],
+    ['м', 'm'],
+    ['н', 'h'],
+    ['о', 'o'],
+    ['р', 'p'],
+    ['с', 'c'],
+    ['т', 't'],
+    ['у', 'y'],
+    ['х', 'x'],
+    ['і', 'i'],
+    ['ј', 'j'],
+    ['ѕ', 's'],
+]);
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function foldHomoglyphs(value) {
+    let result = '';
+    for (const ch of value) {
+        result += HOMOGLYPHS.get(ch) ?? ch;
+    }
+    return result;
+}
+
+/**
+ * @param {string | undefined} token
+ * @returns {boolean}
+ */
+function isValueToken(token) {
+    return token !== undefined && !token.startsWith('-');
+}
+
+/**
+ * @param {string} token
+ * @param {string} name
+ * @param {'long' | 'short'} kind
+ * @returns {string}
+ */
+function unknownOptionError(token, name, kind) {
+    const folded = foldHomoglyphs(name);
+    const knownFolded =
+        kind === 'long'
+            ? LONG_BOOLEAN_FLAGS.has(folded) ||
+              LONG_VALUE_FLAGS.has(folded) ||
+              (folded.startsWith('no-') && NEGATABLE_FLAGS.has(folded.slice(3)))
+            : SHORT_BOOLEAN_FLAGS.has(folded) || SHORT_VALUE_FLAGS.has(folded);
+
+    let message = `Error: unknown option "${token}"`;
+    if (folded !== name && knownFolded) {
+        const suggestion = kind === 'long' ? `--${folded}` : `-${folded}`;
+        message += ` — did you mean "${suggestion}"? (the flag contains non-ASCII lookalike characters)`;
+    }
+    return `${message}\nRun "list-files --help" to see the available options.`;
+}
+
+/**
+ * @param {string[]} argv
+ * @returns {string | null}
+ */
+function validateArgv(argv) {
+    for (let i = 0; i < argv.length; i++) {
+        const token = argv[i];
+
+        // Everything after "--" is positional.
+        if (token === '--') {
+            return null;
+        }
+
+        const isLong = token.startsWith('--');
+        const isShort = !isLong && token.startsWith('-') && token.length > 1;
+        if (!isLong && !isShort) {
+            continue;
+        }
+
+        const body = isLong ? token.slice(2) : token.slice(1);
+        const eqIndex = body.indexOf('=');
+        const name = eqIndex === -1 ? body : body.slice(0, eqIndex);
+
+        if (isLong) {
+            if (LONG_BOOLEAN_FLAGS.has(name)) {
+                continue;
+            }
+            if (LONG_VALUE_FLAGS.has(name)) {
+                if (eqIndex === -1 && isValueToken(argv[i + 1])) {
+                    i++;
+                }
+                continue;
+            }
+            if (name.startsWith('no-') && NEGATABLE_FLAGS.has(name.slice(3))) {
+                continue;
+            }
+            return unknownOptionError(token, name, 'long');
+        }
+
+        if (SHORT_BOOLEAN_FLAGS.has(name)) {
+            continue;
+        }
+        if (SHORT_VALUE_FLAGS.has(name)) {
+            if (eqIndex === -1 && isValueToken(argv[i + 1])) {
+                i++;
+            }
+            continue;
+        }
+
+        // Combined short flags, e.g. "-ah" or "-ai value".
+        if (eqIndex === -1 && name.length > 1) {
+            const chars = [...name];
+            const head = chars.slice(0, -1);
+            const last = chars[chars.length - 1];
+            if (
+                head.every(ch => SHORT_BOOLEAN_FLAGS.has(ch)) &&
+                (SHORT_BOOLEAN_FLAGS.has(last) || SHORT_VALUE_FLAGS.has(last))
+            ) {
+                if (SHORT_VALUE_FLAGS.has(last) && isValueToken(argv[i + 1])) {
+                    i++;
+                }
+                continue;
+            }
+        }
+
+        return unknownOptionError(token, name, 'short');
+    }
+    return null;
 }
 
 /**
@@ -159,14 +316,10 @@ function mergeOptions({ argv, args, config }) {
         include = ['**/*'];
     }
 
-    const exclude = [
-        ...new Set([...(config?.exclude ?? []), ...normalizePatterns(args.exclude)]),
-    ];
+    const exclude = [...new Set([...(config?.exclude ?? []), ...normalizePatterns(args.exclude)])];
 
-    const gitignore =
-        resolveBool(argv, args, 'gitignore') ?? config?.gitignore ?? false;
-    const absolute =
-        resolveBool(argv, args, 'absolute', 'a') ?? config?.absolute ?? false;
+    const gitignore = resolveBool(argv, args, 'gitignore') ?? config?.gitignore ?? false;
+    const absolute = resolveBool(argv, args, 'absolute', 'a') ?? config?.absolute ?? false;
 
     /** @type {string | undefined} */
     let output;
@@ -193,6 +346,11 @@ function mergeOptions({ argv, args, config }) {
  */
 async function main() {
     const rawArgv = process.argv.slice(2);
+    const argvError = validateArgv(rawArgv);
+    if (argvError) {
+        console.error(argvError);
+        process.exit(1);
+    }
     const args = minimist(rawArgv, {
         boolean: ['absolute', 'help', 'gitignore', 'a', 'h'],
         alias: {
@@ -241,8 +399,7 @@ async function main() {
     // --relative-to: require a non-empty path when the flag is present
     if (
         args['relative-to'] !== undefined &&
-        (typeof args['relative-to'] !== 'string' ||
-            args['relative-to'].length === 0)
+        (typeof args['relative-to'] !== 'string' || args['relative-to'].length === 0)
     ) {
         console.error('Error: --relative-to requires a directory path');
         process.exit(1);
@@ -266,9 +423,7 @@ async function main() {
         process.exit(1);
     }
 
-    const relativeToBase = merged.relativeTo
-        ? path.resolve(merged.relativeTo)
-        : process.cwd();
+    const relativeToBase = merged.relativeTo ? path.resolve(merged.relativeTo) : process.cwd();
 
     // Prepare .gitignore
     /** @type {import('ignore').Ignore | null} */
@@ -280,17 +435,13 @@ async function main() {
     if (merged.gitignore) {
         const gitignorePath = findGitignore(dirAbsolute);
         if (!gitignorePath) {
-            console.error(
-                `Error: no .gitignore found in "${dirAbsolute}" or any parent directory`
-            );
+            console.error(`Error: no .gitignore found in "${dirAbsolute}" or any parent directory`);
             process.exit(1);
         }
         gitignoreBase = path.dirname(gitignorePath);
         const relativePrefix = path.relative(gitignoreBase, dirAbsolute);
         if (relativePrefix.startsWith('..')) {
-            console.error(
-                `Error: target directory is outside the scope of ${gitignorePath}`
-            );
+            console.error(`Error: target directory is outside the scope of ${gitignorePath}`);
             process.exit(1);
         }
         try {

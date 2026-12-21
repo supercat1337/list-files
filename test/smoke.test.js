@@ -285,3 +285,78 @@ test('--no-a overrides absolute=true in config', () => {
         '--no-a restores relative paths'
     );
 });
+
+// ---------------------------------------------------------------------------
+// Unknown options
+// ---------------------------------------------------------------------------
+
+test('unknown option: Cyrillic "-с" is rejected with a suggestion', () => {
+    // U+0441 CYRILLIC SMALL LETTER ES looks like Latin "c".
+    const { stderr, status } = runCli(['-\u0441', 'list-files.toml']);
+    assert.equal(status, 1);
+    assert.match(stderr, /Error: unknown option "-\u0441"/);
+    assert.match(stderr, /did you mean "-c"/);
+    assert.match(stderr, /non-ASCII lookalike characters/);
+});
+
+test('unknown option: long flag with a Cyrillic lookalike is rejected', () => {
+    // U+043E CYRILLIC SMALL LETTER O inside "--gitignore".
+    const { stderr, status } = runCli(['--gitign\u043ere']);
+    assert.equal(status, 1);
+    assert.match(stderr, /Error: unknown option "--gitign\u043ere"/);
+    assert.match(stderr, /did you mean "--gitignore"/);
+});
+
+test('unknown option: plain typo is rejected without a suggestion', () => {
+    const { stderr, status } = runCli(['--gitignor']);
+    assert.equal(status, 1);
+    assert.match(stderr, /Error: unknown option "--gitignor"/);
+    assert.doesNotMatch(stderr, /did you mean/);
+    assert.match(stderr, /Run "list-files --help"/);
+});
+
+test('unknown option: unknown short flag is rejected', () => {
+    const { stderr, status } = runCli(['-x']);
+    assert.equal(status, 1);
+    assert.match(stderr, /Error: unknown option "-x"/);
+});
+
+test('unknown option: unknown --no-<flag> is rejected', () => {
+    const { stderr, status } = runCli(['--no-foo']);
+    assert.equal(status, 1);
+    assert.match(stderr, /Error: unknown option "--no-foo"/);
+});
+
+test('valid options: value-taking flags consume their values', () => {
+    const { stdout, status } = runCli(['-i', '**/*.js', '-e', '**/test/**']);
+    assert.equal(status, 0);
+    assert.deepEqual(lines(stdout), [
+        'node_modules/foo/index.js',
+        'src/index.js',
+        'src/utils.js',
+    ]);
+});
+
+test('valid options: --include=value form is accepted', () => {
+    const { stdout, status } = runCli(['--include=**/*.js']);
+    assert.equal(status, 0);
+    assert.deepEqual(lines(stdout), [
+        'node_modules/foo/index.js',
+        'src/index.js',
+        'src/utils.js',
+        'test/index.test.js',
+    ]);
+});
+
+test('valid options: combined short boolean flags are accepted', () => {
+    const { stdout, status } = runCli(['-ah']);
+    assert.equal(status, 0);
+    assert.ok(stdout.includes('Usage: list-files'));
+});
+
+test('-- stops option parsing', () => {
+    const { stderr, status } = runCli(['--', '--unknown-flag']);
+    assert.equal(status, 1);
+    assert.doesNotMatch(stderr, /unknown option/);
+    assert.match(stderr, /Error accessing directory "--unknown-flag"/);
+});
